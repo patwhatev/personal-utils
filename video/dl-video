@@ -1,0 +1,496 @@
+#!/usr/bin/env zsh
+# Download a video (e.g. from ok.ru) with audio/video kept in sync, saved
+# into ~/Documents/Movies.
+# Usage: dl-video <url>
+#        dl-vj-bulk <url>... | dl-vj-bulk <file-of-urls>
+#
+# ok.ru (and similar sites) serve video and audio as separate DASH streams
+# that yt-dlp's default "-f bestvideo+bestaudio" just stream-copies into one
+# container -- if their timestamps/durations don't line up, the merged file
+# drifts out of sync. This downloads the two streams separately, then uses
+# ffmpeg to regenerate timestamps and resample the audio against the video's
+# clock, which fixes that drift instead of just copying it through.
+#
+# ok.ru's video track is also VP9, which QuickTime Player cannot decode in
+# any container -- so the video track is transcoded to H.264 rather than
+# stream-copied, so the result actually opens in QuickTime. Audio is already
+# synced by the resample step above, so it's just re-encoded to AAC.
+#
+# Size vs. quality: playback is on a 720p projector, so the output is scaled
+# down to DL_VIDEO_HEIGHT (default 720; never upscaled). The source is capped
+# at 1080p rather than fetching 4K -- a 1080p source downscaled to 720p looks
+# noticeably sharper than a native 720p stream, but 4K adds nothing visible
+# at 720p and costs a lot more bandwidth. Encoding uses libx264 at constant
+# quality (CRF) instead of a fixed bitrate: CRF spends bits where the picture
+# needs them, so it's both smaller and better-looking than the hardware
+# encoder at the same size. Roughly 1-2 GB/hour at 720p, vs ~7 GB/hour before
+# for 4K sources. Tune with DL_VIDEO_CRF (lower = bigger/better; 18 is
+# visually lossless, 23 is x264's default).
+#
+# NOTE: as of 2026-09, stock yt-dlp's Odnoklassniki (ok.ru) extractor is
+# broken upstream (github.com/yt-dlp/yt-dlp/issues/17585). Until that's
+# fixed in a stable release, this uses a community fork build installed in
+# its own venv (~/.local/share/yt-dlp-okru) for ok.ru URLs specifically,
+# falling back to regular yt-dlp for everything else. To remove the fork
+# later: rm -rf ~/.local/share/yt-dlp-okru
+
+# Pages that embed the Stream Origin player (embedorigin.cc/e/<code>).
+# Add other host sites that use the same player here.
+_DL_VIDEO_STREAMORIGIN_HOSTS=(watchhouseonline.cc)
+
+# _dl_video_streamorigin <url>
+# yt-dlp can't extract Stream Origin embeds: the player is a JS app that
+# calls GET https://embedorigin.cc/app/v1/play/<code>, whose JSON carries a
+# signed, short-lived (~1h) HLS URL ("hls", or "mp4") and the title. That
+# stream needs no cookies or referer, so yt-dlp can take it from there.
+# Host pages (e.g. watchhouseonline.cc) sit behind a Cloudflare challenge
+# that plain curl fails, so the page is fetched via yt-dlp's --impersonate
+# and the iframe's /e/<code> link is scraped out of it.
+# Prints "<title>\n<stream-url>"; returns 1 if nothing was found.
+_dl_video_streamorigin() {
+  local url="$1" code
+  if [[ "$url" =~ '(embedorigin|streamorigin)\.cc/e/([a-z0-9]{12})' ]]; then
+    code="${match[2]}"
+  else
+    local tmp
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/dl-video-page.XXXXXX") || return 1
+    # yt-dlp exits non-zero ("Unsupported URL") but still writes the page.
+    (cd "$tmp" && yt-dlp --impersonate chrome --write-pages -s "$url" >/dev/null 2>&1)
+    code=$(grep -ohE '(embedorigin|streamorigin)\.cc/e/[a-z0-9]{12}' "$tmp"/*.dump(N) /dev/null | head -n1)
+    rm -rf "$tmp"
+    code="${code##*/}"
+  fi
+  [[ -z "$code" ]] && return 1
+
+  local json
+  json=$(curl -fsS -A 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36' \
+      "https://embedorigin.cc/app/v1/play/${code}?embed=1") || return 1
+  jq -r '(.title // ""), (if (.hls // "") != "" then .hls else (.mp4 // "") end)' <<<"$json"
+}
+
+# --- Quiet output -----------------------------------------------------------
+# yt-dlp and ffmpeg output goes to a per-run log file instead of the screen;
+# the screen only shows the "==>" step lines plus one progress line that is
+# redrawn in place. If the run fails, the warnings/errors from the log are
+# printed (see _dl_report) and the full log is kept.
+
+# _dl_hms <seconds>: format as h:mm:ss.
+_dl_hms() {
+  local -i s=$1
+  printf '%d:%02d:%02d' $(( s / 3600 )) $(( s % 3600 / 60 )) $(( s % 60 ))
+}
+
+# _dl_progress_ytdlp <log>: reads yt-dlp's output on stdin. Lines tagged
+# "@@P " (from --progress-template) are drawn as the progress line;
+# everything else is appended to the log.
+_dl_progress_ytdlp() {
+  zmodload -F zsh/datetime p:EPOCHREALTIME
+  local log="$1" line fmt last="" pct bytes speed eta
+  local -a f
+  local -F t0 el maxpct
+  while IFS= read -r line; do
+    if [[ "$line" == '@@P '* ]]; then
+      f=("${(@s:|:)${line#@@P }}")
+      fmt="${f[1]}" pct="${f[2]// /}" bytes="${f[3]}" speed="${f[4]// /}"
+      if [[ "$fmt" != "$last" ]]; then
+        # Next stream (video -> audio): keep the finished line, start anew.
+        [[ -n "$last" ]] && printf '\n'
+        last="$fmt" t0=$EPOCHREALTIME maxpct=0
+      fi
+      eta=""
+      pct="${pct%\%}"
+      # Parallel fragments report out of order; never let the bar go back.
+      if [[ "$pct" =~ '^[0-9.]+$' ]]; then
+        (( pct > maxpct )) && maxpct=$pct
+        pct=$(printf '%.1f' $maxpct)
+      fi
+      if [[ "$pct" =~ '^[0-9.]+$' ]] && (( pct > 0.5 && pct < 100 )); then
+        el=$(( EPOCHREALTIME - t0 ))
+        eta="  ETA $(_dl_hms $(( el * (100 - pct) / pct )))"
+      fi
+      [[ "$speed" == *[0-9]* ]] || speed="-"
+      printf '\r\e[K    downloading [%s] %5s%%  %s  %s%s' "$fmt" "$pct" "$bytes" "$speed" "$eta"
+    else
+      print -r -- "$line" >>"$log"
+    fi
+  done
+  [[ -n "$last" ]] && printf '\n'
+}
+
+# _dl_progress_ffmpeg <total-seconds>: reads ffmpeg's -progress key=value
+# stream on stdin and draws percent / position / speed / ETA.
+_dl_progress_ffmpeg() {
+  local total="$1" key val speed="" x eta
+  local -F t=0
+  while IFS='=' read -r key val; do
+    case "$key" in
+      out_time_us) [[ "$val" == <-> ]] && t=$(( val / 1000000.0 )) ;;
+      speed) speed="${val// /}" ;;
+      progress)
+        if (( total > 0 )); then
+          (( t > total )) && t=$total
+          eta=""
+          x="${speed%x}"
+          if [[ "$x" =~ '^[0-9]*\.?[0-9]+$' ]] && (( x > 0 )); then
+            eta=", ETA $(_dl_hms $(( (total - t) / x )))"
+          fi
+          printf '\r\e[K    %5.1f%%  %s / %s  (%s%s)' $(( t * 100.0 / total )) \
+              "$(_dl_hms $t)" "$(_dl_hms $total)" "${speed:-?}" "$eta"
+        else
+          printf '\r\e[K    %s encoded  (%s)' "$(_dl_hms $t)" "${speed:-?}"
+        fi
+        [[ "$val" == end ]] && printf '\n'
+        ;;
+    esac
+  done
+}
+
+# _dl_report <log>: print the warnings/errors from a failed run. yt-dlp's
+# routine "[info] ..." / "[download] ..." lines are skipped unless they
+# mention an error or retry; everything else in the log (yt-dlp WARNING/ERROR
+# lines, ffmpeg at -loglevel warning, ffprobe/curl errors) is a problem report.
+_dl_report() {
+  local log="$1"
+  echo >&2
+  echo "==> Warnings/errors from this run:" >&2
+  awk 'tolower($0) ~ /error|warn|fail|retr|unable|denied|invalid|not found/ \
+       || $0 !~ /^\[[^] ]+\] /' "$log" | sed 's/^/    /' >&2
+  echo "==> Full log: $log" >&2
+}
+
+# _dl_video_fetch <url> [start-seconds] [end-seconds] [name-suffix]
+# Shared worker for dl-video and dl-vj-bulk. Empty start/end mean "from the
+# beginning" / "to the end".
+_dl_video_fetch() {
+  local url="$1" start="$2" end="$3" suffix="$4"
+  local outdir="$HOME/Documents/Movies"
+  local height_cap="${DL_VIDEO_HEIGHT:-720}"
+  local crf="${DL_VIDEO_CRF:-20}"
+  local src_cap=$(( height_cap > 1080 ? height_cap : 1080 ))
+
+  local ytdlp="yt-dlp"
+  if [[ "$url" == *ok.ru* && -x "$HOME/.local/share/yt-dlp-okru/bin/yt-dlp" ]]; then
+    ytdlp="$HOME/.local/share/yt-dlp-okru/bin/yt-dlp"
+  fi
+
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "dl-video: 'ffmpeg' is required but not found in PATH" >&2
+    return 1
+  fi
+  if [[ "$ytdlp" == "yt-dlp" ]] && ! command -v yt-dlp >/dev/null 2>&1; then
+    echo "dl-video: 'yt-dlp' is required but not found in PATH" >&2
+    return 1
+  fi
+
+  # Stream Origin embeds: the page URL gets swapped for the direct HLS stream
+  # (inside the retry loop below, since the signed stream URL expires), and
+  # the player's title is kept (yt-dlp would just call it "master").
+  local forced_title="" host
+  local is_so=0
+  [[ "$url" == *embedorigin.cc/e/* || "$url" == *streamorigin.cc/e/* ]] && is_so=1
+  for host in "${_DL_VIDEO_STREAMORIGIN_HOSTS[@]}"; do
+    [[ "$url" == *"$host"* ]] && is_so=1
+  done
+
+  mkdir -p "$outdir" || return 1
+
+  local workdir log ok=0
+  workdir=$(mktemp -d "${TMPDIR:-/tmp}/dl-video.XXXXXX") || return 1
+  log=$(mktemp "${TMPDIR:-/tmp}/dl-video-log.XXXXXX") || { rm -rf "$workdir"; return 1; }
+  print -r -- "dl-video $(date '+%Y-%m-%d %H:%M:%S') $url" >>"$log"
+
+  # zsh has no bash-style RETURN trap; `always` runs on any exit from the
+  # block below (normal return, error, or Ctrl-C) so the temp dir always
+  # gets cleaned up, and a failed run always reports what went wrong.
+  {
+    # YouTube flags IPs that hit it too often ("Sign in to confirm you're not
+    # a bot", or 403s on the stream URLs). To stay under that: borrow the
+    # browser's signed-in YouTube session (DL_VIDEO_COOKIES_BROWSER, default
+    # chrome; set it empty to disable), pace the extraction requests, and
+    # fetch the title + video + audio in ONE yt-dlp run instead of three.
+    local -a yt_opts=(--no-playlist)
+    if [[ "$url" == *youtube.com* || "$url" == *youtu.be* ]]; then
+      local browser="${DL_VIDEO_COOKIES_BROWSER-chrome}"
+      [[ -n "$browser" ]] && yt_opts+=(--cookies-from-browser "$browser")
+      yt_opts+=(--sleep-requests 1)
+    fi
+
+    # Flaky CDNs (e.g. Cloudflare 530s on single HLS fragments): retry each
+    # fragment with exponential backoff (1s, 2s, 4s ... capped at 20s) rather
+    # than yt-dlp's default of 10 back-to-back retries, and if a fragment is
+    # still missing, fail the attempt instead of silently leaving a gap in the
+    # video. Fragments download DL_VIDEO_CONCURRENCY at a time (default 4) to
+    # get around slow per-connection speeds; set it to 1 if a host starts
+    # throwing more errors under parallel load.
+    yt_opts+=(
+      --fragment-retries 30
+      --retry-sleep fragment:exp=1:20
+      --abort-on-unavailable-fragments
+      -N "${DL_VIDEO_CONCURRENCY:-4}"
+    )
+
+    # Skip yt-dlp's own post-download fixups (e.g. FixupM3u8 remuxing HLS
+    # MPEG-TS into MP4). The ffmpeg re-encode below rebuilds timestamps and
+    # the container anyway, and on some streams the remux fails ("Conversion
+    # failed!"), which made a complete download count as a failure.
+    yt_opts+=(--fixup never)
+
+    # Machine-readable progress for _dl_progress_ytdlp (format|%|bytes|speed).
+    # yt-dlp's own size/ETA are mostly blank for concurrent HLS fragments,
+    # so the filter computes the ETA itself from percent done vs. time.
+    yt_opts+=(
+      --newline --color never
+      --progress-template 'download:@@P %(info.format_id)s|%(progress._percent_str)s|%(progress.downloaded_bytes)#.1DB|%(progress._speed_str)s'
+    )
+
+    # Separate video and audio formats (the "," downloads both), each saved
+    # by format id; which file is which gets sorted out with ffprobe below.
+    # A failed attempt (e.g. a transient 403) is retried with fresh stream
+    # URLs after a growing pause -- Stream Origin embeds are re-resolved each
+    # attempt, so a slow first attempt can't leave us with an expired link.
+    local attempt dl_url why
+    local -a so
+    for attempt in 1 2 3; do
+      rm -rf "$workdir"/*(N)
+      print -r -- "==> attempt $attempt/3" >>"$log"
+      dl_url="$url"
+      if (( is_so )); then
+        echo "==> Resolving Stream Origin embed..."
+        so=("${(@f)$(_dl_video_streamorigin "$url" 2>>"$log")}")
+        if [[ -n "${so[2]}" ]]; then
+          forced_title="${so[1]//\//_}"
+          dl_url="${so[2]}"
+        else
+          echo "dl-video: could not find a Stream Origin stream on $url" >&2
+          dl_url=""
+        fi
+      fi
+      if [[ -n "$dl_url" ]]; then
+        echo "==> Downloading video (<= ${src_cap}p) + audio streams (attempt $attempt/3)..."
+        "$ytdlp" "${yt_opts[@]}" \
+            -f "bestvideo[height<=${src_cap}]/bestvideo/best,bestaudio/best" \
+            --print-to-file "%(title)#S" "$workdir/title.txt" \
+            -o "$workdir/stream-%(format_id)s.%(ext)s" "$dl_url" </dev/null 2>&1 \
+          | _dl_progress_ytdlp "$log"
+        (( pipestatus[1] == 0 )) && break
+      fi
+      if (( attempt == 3 )); then
+        echo "dl-video: failed to download streams" >&2
+        return 1
+      fi
+      why=$(grep '^ERROR' "$log" | tail -n1)
+      [[ -n "$why" ]] && echo "    $why" >&2
+      echo "dl-video: download failed, retrying in $(( attempt * 15 ))s..." >&2
+      sleep $(( attempt * 15 ))
+    done
+
+    local title
+    title="$forced_title"
+    [[ -z "$title" ]] && title=$(head -n1 "$workdir/title.txt" 2>/dev/null)
+    if [[ -z "$title" ]]; then
+      title="dl-video-$(date +%Y%m%d-%H%M%S)"
+    fi
+
+    # If the site only had a combined format, both selectors resolve to the
+    # same file and it's used as both video and audio input.
+    local f video_file audio_file
+    for f in "$workdir"/stream-*(N); do
+      if [[ -n $(ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$f" 2>>"$log") ]]; then
+        [[ -z "$video_file" ]] && video_file="$f"
+      elif [[ -z "$audio_file" ]]; then
+        audio_file="$f"
+      fi
+    done
+    [[ -z "$audio_file" ]] && audio_file="$video_file"
+
+    if [[ -z "$video_file" || -z "$audio_file" ]]; then
+      echo "dl-video: could not locate downloaded video/audio files" >&2
+      return 1
+    fi
+
+    # Trimming happens here rather than in yt-dlp (--download-sections):
+    # cutting the two streams separately at download time can leave them
+    # starting at different keyframes, which reintroduces the sync drift
+    # this whole function exists to fix. Output-side -ss/-to on a re-encode
+    # is frame-accurate.
+    local trim_args=()
+    [[ -n "$start" ]] && trim_args+=(-ss "$start")
+    [[ -n "$end" ]] && trim_args+=(-to "$end")
+
+    local outfile="$outdir/${title}${suffix}.mp4"
+    # Length of the output, for the progress percentage (0 = unknown).
+    local total=0 dur
+    dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$video_file" 2>>"$log")
+    [[ "$dur" =~ '^[0-9]+(\.[0-9]+)?$' ]] || dur=0
+    if [[ -n "$end" ]]; then
+      total=$(( end - ${start:-0} ))
+    elif (( dur > 0 )); then
+      total=$(( dur - ${start:-0} ))
+    fi
+
+    echo "==> Merging with sync fix, encoding H.264 <= ${height_cap}p (CRF $crf) -> $outfile"
+    print -r -- "==> ffmpeg merge" >>"$log"
+    ffmpeg -hide_banner -nostdin -nostats -loglevel warning -progress pipe:1 -y \
+        -fflags +genpts -i "$video_file" \
+        -fflags +genpts -i "$audio_file" \
+        -filter_complex "[0:v]scale=-2:'min(${height_cap},ih)':flags=lanczos[vout];[1:a]aresample=async=1:first_pts=0[aout]" \
+        -map "[vout]" -map "[aout]" \
+        "${trim_args[@]}" \
+        -c:v libx264 -crf "$crf" -preset slow -profile:v high -tag:v avc1 -pix_fmt yuv420p \
+        -c:a aac -b:a 160k \
+        -avoid_negative_ts make_zero \
+        -movflags +faststart \
+        "$outfile" 2>>"$log" | _dl_progress_ffmpeg "$total"
+    if (( pipestatus[1] != 0 )); then
+      echo "dl-video: ffmpeg merge failed" >&2
+      return 1
+    fi
+
+    ok=1
+    echo "==> Done: $outfile"
+  } always {
+    rm -rf "$workdir"
+    if (( ok )); then
+      rm -f "$log"
+    else
+      _dl_report "$log"
+    fi
+  }
+}
+
+dl-video() {
+  if [[ -z "$1" ]]; then
+    echo "Usage: dl-video <url>" >&2
+    return 1
+  fi
+  _dl_video_fetch "$1"
+}
+
+# Asks for every clip's start/end up front, then downloads them all, so you
+# can answer the prompts and walk away. Blank start = from the beginning,
+# blank end = to the end.
+#
+# Run with no arguments to paste a list (end with an empty line or Ctrl-D),
+# or pass a file of URLs, or URLs as arguments. Each line can be messy --
+# "- https://... (last 2)" works: the URL is pulled out and the whole line
+# is shown at the prompt so notes like "(last 2)" stay visible.
+# _dl_vj_secs <time>: parse "2.30" / ".30" / "2:30" (minutes.seconds) or
+# "90" (seconds) into whole seconds in $REPLY. Seconds after the dot must be
+# two digits (00-59) so "2.3" is rejected rather than silently guessed.
+_dl_vj_secs() {
+  if [[ "$1" =~ '^([0-9]*)[.:]([0-5][0-9])$' ]]; then
+    REPLY=$(( 10#${match[1]:-0} * 60 + 10#${match[2]} ))
+  elif [[ "$1" =~ '^[0-9]+$' ]]; then
+    REPLY=$(( 10#$1 ))
+  else
+    return 1
+  fi
+}
+
+# _dl_vj_mss <seconds> [separator]: format as m:ss (or m.ss for filenames).
+_dl_vj_mss() {
+  printf '%d%s%02d' $(( $1 / 60 )) "${2:-:}" $(( $1 % 60 ))
+}
+
+dl-vj-bulk() {
+  local -a lines
+  local line
+  if (( $# == 0 )); then
+    echo "Paste URLs (one per line), then press Enter on an empty line or Ctrl-D:"
+    while IFS= read -r line; do
+      [[ -z "${line//[[:space:]]/}" ]] && break
+      lines+=("$line")
+    done
+  elif (( $# == 1 )) && [[ -f "$1" ]]; then
+    lines=(${(f)"$(<"$1")"})
+  else
+    lines=("$@")
+  fi
+
+  local -a urls notes
+  for line in "${lines[@]}"; do
+    [[ "$line" =~ '^[[:space:]]*#' ]] && continue
+    if [[ "$line" =~ 'https?://[^[:space:]]+' ]]; then
+      urls+=("$MATCH")
+      [[ "$line" =~ '^[[:space:]-]*(.*[^[:space:]])' ]]
+      notes+=("${match[1]}")
+    fi
+  done
+  if (( ${#urls} == 0 )); then
+    echo "Usage: dl-vj-bulk                (then paste a list)" >&2
+    echo "       dl-vj-bulk <url>... | dl-vj-bulk <file-of-urls>" >&2
+    return 1
+  fi
+  echo "==> ${#urls} URLs"
+
+  # Times are typed as M.SS ("2.30" = 2:30, ".30" or "0.30" = 0:30; "2:30"
+  # works too) or as plain seconds ("90" = 1:30). Each answer is echoed back
+  # as m:ss so a typo is obvious before anything downloads.
+  #
+  # Prompts read from the terminal directly, so leftover pasted text in
+  # stdin can never be mistaken for start/end answers.
+  local -a starts ends
+  local i in start end
+  for (( i = 1; i <= ${#urls}; i++ )); do
+    echo
+    echo "[$i/${#urls}] ${notes[i]}"
+    while true; do
+      read -r "in?  start (M.SS, blank = beginning): " </dev/tty
+      start=""
+      [[ -z "$in" ]] && break
+      if _dl_vj_secs "$in"; then
+        start=$REPLY
+        echo "    -> $(_dl_vj_mss $start)"
+        break
+      fi
+      echo "    can't read '$in' -- use M.SS like 2.30, or plain seconds" >&2
+    done
+    while true; do
+      read -r "in?  end   (M.SS, blank = end of video): " </dev/tty
+      end=""
+      [[ -z "$in" ]] && break
+      if ! _dl_vj_secs "$in"; then
+        echo "    can't read '$in' -- use M.SS like 2.30, or plain seconds" >&2
+      elif (( REPLY <= ${start:-0} )); then
+        echo "    end must be after start ($(_dl_vj_mss ${start:-0}))" >&2
+      else
+        end=$REPLY
+        echo "    -> $(_dl_vj_mss $end)"
+        break
+      fi
+    done
+    starts[i]="$start"
+    ends[i]="$end"
+  done
+
+  local -a failed
+  local suffix
+  for (( i = 1; i <= ${#urls}; i++ )); do
+    # A short random pause between videos so a long batch doesn't look like
+    # a bot to YouTube.
+    (( i > 1 )) && sleep $(( 5 + RANDOM % 11 ))
+    echo
+    echo "==> [$i/${#urls}] ${urls[i]}"
+    suffix=""
+    if [[ -n "${starts[i]}${ends[i]}" ]]; then
+      suffix="_$(_dl_vj_mss ${starts[i]:-0} .)-"
+      [[ -n "${ends[i]}" ]] && suffix+="$(_dl_vj_mss ${ends[i]} .)" || suffix+="end"
+    fi
+    _dl_video_fetch "${urls[i]}" "${starts[i]}" "${ends[i]}" "$suffix" || failed+=("${urls[i]}")
+  done
+
+  echo
+  if (( ${#failed} )); then
+    echo "==> ${#failed} of ${#urls} failed:" >&2
+    printf '  %s\n' "${failed[@]}" >&2
+    return 1
+  fi
+  echo "==> All ${#urls} clips done."
+}
+
+# Entry point: this one file is installed under both names (symlinks in
+# ~/.local/bin), and the name it was run as picks the command.
+case "${0:t}" in
+  dl-vj-bulk) dl-vj-bulk "$@" ;;
+  *)          dl-video "$@" ;;
+esac
